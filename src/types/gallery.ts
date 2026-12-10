@@ -2,6 +2,13 @@ export type MediumType = 'acrylic' | 'oil_pastel' | 'watercolor' | 'archival_ink
 
 export type ArtworkAspect = 'portrait' | 'landscape' | 'square';
 
+export type PortfolioCategorySlug =
+  | 'painting'
+  | 'sketch'
+  | 'digital'
+  | 'earlydays'
+  | 'photo';
+
 export interface PaletteSpec {
   name: string;
   background: string;
@@ -22,6 +29,7 @@ export interface RoomSpec {
   title: string;
   subtitle: string;
   mediumFocus: MediumType;
+  categorySlug: PortfolioCategorySlug;
   wallColor: number;
   trimColor: number;
   floorTint: number;
@@ -30,15 +38,44 @@ export interface RoomSpec {
   zEnd: number;
 }
 
+export interface WpPortfolioItem {
+  id: number;
+  postType?: 'portfolio' | 'product';
+  slug: string;
+  title: string;
+  description: string;
+  date: string;
+  year: number;
+  link: string;
+  productUrl?: string;
+  priceFormatted?: string;
+  categories: Array<{ id: number; slug: string; name: string }>;
+  tags: string[];
+  thumbUrl: string;
+  galleryUrl: string;
+  fullUrl: string;
+  width: number;
+  height: number;
+  altText: string;
+}
+
 export interface ArtworkSpec {
   id: string;
+  wpId?: number;
+  postType?: 'portfolio' | 'product';
+  wpLink?: string;
+  productUrl?: string;
+  priceFormatted?: string;
   accessionNumber: string;
   title: string;
   subjectNote: string;
   medium: MediumType;
   mediumLabel: string;
+  categories: string[];
+  categorySlugs: string[];
   year: number;
   dimensionsCm: string;
+  pixelDimensions?: string;
   roomIndex: number;
   roomTitle: string;
   seed: number;
@@ -49,6 +86,9 @@ export interface ArtworkSpec {
   rotationY: number;
   frameWidth: number;
   frameHeight: number;
+  thumbUrl?: string;
+  galleryUrl?: string;
+  fullUrl?: string;
 }
 
 export interface CameraHudState {
@@ -58,4 +98,5 @@ export interface CameraHudState {
   focusedArtworkId: string | null;
   hoveredArtworkId: string | null;
   walkProgress: number;
+  rehangCount?: number;
 }

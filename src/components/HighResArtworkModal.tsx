@@ -3,6 +3,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Compass,
+  ExternalLink,
   Maximize2,
   RotateCcw,
   Search,
@@ -28,7 +29,7 @@ export const HighResArtworkModal: React.FC<HighResArtworkModalProps> = ({
   onSelectArtwork,
   onJumpTo3D,
 }) => {
-  const hiResCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const sourceImageRef = useRef<HTMLImageElement | HTMLCanvasElement | null>(null);
   const displayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
 
@@ -36,36 +37,22 @@ export const HighResArtworkModal: React.FC<HighResArtworkModalProps> = ({
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [loupeActive, setLoupeActive] = useState(false);
   const [cursorPos, setCursorPos] = useState<{ x: number; y: number } | null>(null);
-  const [resolutionLabel, setResolutionLabel] = useState('2048 × 2560 px');
+  const [resolutionLabel, setResolutionLabel] = useState('');
+  const [imageLoading, setImageLoading] = useState(false);
+  const [sourceRevision, setSourceRevision] = useState(0);
 
   const isDraggingRef = useRef(false);
   const dragStartRef = useRef({ x: 0, y: 0, panX: 0, panY: 0 });
 
-  // Render ultra-high-resolution artwork offscreen whenever artwork changes
-  useEffect(() => {
-    if (!artwork) return;
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
-
-    const hiW =
-      artwork.aspect === 'landscape' ? 2400 : artwork.aspect === 'square' ? 2048 : 2048;
-    const hiH =
-      artwork.aspect === 'landscape' ? 1744 : artwork.aspect === 'square' ? 2048 : 2560;
-    setResolutionLabel(`${hiW} × ${hiH} px`);
-
-    const offscreen = document.createElement('canvas');
-    renderProceduralArtwork(artwork, offscreen, hiW, hiH);
-    hiResCanvasRef.current = offscreen;
-
-    // Draw initial crisp canvas preview
-    drawStageCanvas();
-  }, [artwork]);
-
   const drawStageCanvas = () => {
-    const src = hiResCanvasRef.current;
+    const src = sourceImageRef.current;
     const dst = displayCanvasRef.current;
     const stage = stageRef.current;
     if (!src || !dst || !stage) return;
+
+    const srcW = src instanceof HTMLImageElement ? src.naturalWidth : src.width;
+    const srcH = src instanceof HTMLImageElement ? src.naturalHeight : src.height;
+    if (!srcW || !srcH) return;
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const stageW = stage.clientWidth;
@@ -84,10 +71,9 @@ export const HighResArtworkModal: React.FC<HighResArtworkModalProps> = ({
     ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, stageW, stageH);
 
-    // Base fit scale leaving museum breathing margin
-    const fitScale = Math.min((stageW - 64) / src.width, (stageH - 64) / src.height);
-    const drawW = src.width * fitScale * zoom;
-    const drawH = src.height * fitScale * zoom;
+    const fitScale = Math.min((stageW - 64) / srcW, (stageH - 64) / srcH);
+    const drawW = srcW * fitScale * zoom;
+    const drawH = srcH * fitScale * zoom;
 
     const maxPanX = Math.max(0, (drawW - stageW * 0.72) / 2);
     const maxPanY = Math.max(0, (drawH - stageH * 0.72) / 2);
@@ -97,7 +83,6 @@ export const HighResArtworkModal: React.FC<HighResArtworkModalProps> = ({
     const drawX = (stageW - drawW) / 2 + clampedX;
     const drawY = (stageH - drawH) / 2 + clampedY;
 
-    // Frame shadow and subtle linen matboard border
     ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
     ctx.fillRect(drawX + 8, drawY + 12, drawW, drawH);
 
@@ -109,22 +94,20 @@ export const HighResArtworkModal: React.FC<HighResArtworkModalProps> = ({
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(src, drawX, drawY, drawW, drawH);
 
-    // Optical Conservator Loupe (4x macro lens over cursor)
     if (loupeActive && cursorPos) {
       const lx = cursorPos.x;
       const ly = cursorPos.y;
       const loupeRadius = 92;
       const macroFactor = 3.2;
 
-      // Map cursor coordinate back to source canvas pixel
       const relX = (lx - drawX) / drawW;
       const relY = (ly - drawY) / drawH;
 
       if (relX >= 0 && relX <= 1 && relY >= 0 && relY <= 1) {
-        const srcX = relX * src.width;
-        const srcY = relY * src.height;
-        const sampleHalfW = (loupeRadius / (fitScale * zoom)) / macroFactor;
-        const sampleHalfH = (loupeRadius / (fitScale * zoom)) / macroFactor;
+        const srcX = relX * srcW;
+        const srcY = relY * srcH;
+        const sampleHalfW = loupeRadius / (fitScale * zoom) / macroFactor;
+        const sampleHalfH = loupeRadius / (fitScale * zoom) / macroFactor;
 
         ctx.save();
         ctx.beginPath();
@@ -147,14 +130,12 @@ export const HighResArtworkModal: React.FC<HighResArtworkModalProps> = ({
         );
         ctx.restore();
 
-        // Brass loupe bezel
         ctx.beginPath();
         ctx.arc(lx, ly, loupeRadius, 0, Math.PI * 2);
         ctx.strokeStyle = '#C8A96E';
         ctx.lineWidth = 3;
         ctx.stroke();
 
-        // Subtle crosshair ticks
         ctx.strokeStyle = 'rgba(200, 169, 110, 0.55)';
         ctx.lineWidth = 1;
         ctx.beginPath();
@@ -170,16 +151,65 @@ export const HighResArtworkModal: React.FC<HighResArtworkModalProps> = ({
   };
 
   useEffect(() => {
+    if (!artwork) return;
+    let cancelled = false;
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+
+    const targetUrl = artwork.fullUrl || artwork.galleryUrl || artwork.thumbUrl;
+    if (targetUrl) {
+      setImageLoading(true);
+      setResolutionLabel(artwork.pixelDimensions || 'Loading full resolution…');
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        if (cancelled) return;
+        sourceImageRef.current = img;
+        setResolutionLabel(`${img.naturalWidth} × ${img.naturalHeight} px`);
+        setImageLoading(false);
+        setSourceRevision((r) => r + 1);
+      };
+      img.onerror = () => {
+        if (cancelled) return;
+        const fallback = document.createElement('canvas');
+        renderProceduralArtwork(artwork, fallback, 1440, 1800);
+        sourceImageRef.current = fallback;
+        setResolutionLabel('1440 × 1800 px');
+        setImageLoading(false);
+        setSourceRevision((r) => r + 1);
+      };
+      img.src = targetUrl;
+    } else {
+      const hiW =
+        artwork.aspect === 'landscape' ? 2400 : artwork.aspect === 'square' ? 2048 : 2048;
+      const hiH =
+        artwork.aspect === 'landscape' ? 1744 : artwork.aspect === 'square' ? 2048 : 2560;
+      const offscreen = document.createElement('canvas');
+      renderProceduralArtwork(artwork, offscreen, hiW, hiH);
+      sourceImageRef.current = offscreen;
+      setResolutionLabel(`${hiW} × ${hiH} px`);
+      setImageLoading(false);
+      setSourceRevision((r) => r + 1);
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [artwork]);
+
+  useEffect(() => {
     drawStageCanvas();
-  }, [artwork, zoom, pan, loupeActive, cursorPos]);
+  }, [artwork, sourceRevision, zoom, pan, loupeActive, cursorPos]);
 
   useEffect(() => {
     if (!artwork) return;
     const onResize = () => drawStageCanvas();
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
-      if (e.key === '+' || e.key === '=') setZoom((z) => Math.min(8, Number((z + 0.6).toFixed(2))));
-      if (e.key === '-') setZoom((z) => Math.max(1, Number((z - 0.6).toFixed(2))));
+      if (e.key === '+' || e.key === '=')
+        setZoom((z) => Math.min(8, Number((z + 0.6).toFixed(2))));
+      if (e.key === '-')
+        setZoom((z) => Math.max(1, Number((z - 0.6).toFixed(2))));
       if (e.key === '0') {
         setZoom(1);
         setPan({ x: 0, y: 0 });
@@ -220,15 +250,17 @@ export const HighResArtworkModal: React.FC<HighResArtworkModalProps> = ({
       aria-modal="true"
       aria-label={`High-resolution view of ${artwork.title}`}
     >
-      {/* Left/Center: High-Resolution Interactive Canvas Viewport */}
       <div className="relative flex-1 flex flex-col min-h-[58vh] lg:min-h-0">
-        {/* Top Bar inside Inspector */}
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-white/10 bg-[#1B1815]">
           <div className="flex items-center gap-3 text-xs text-stone-300">
-            <span className="font-mono tabular-nums text-[#D6BC8D]">{artwork.accessionNumber}</span>
+            <span className="font-mono tabular-nums text-[#D6BC8D]">
+              {artwork.accessionNumber}
+            </span>
             <span aria-hidden="true">·</span>
             <span className="truncate max-w-[200px] sm:max-w-none">{artwork.title}</span>
-            <span aria-hidden="true" className="hidden sm:inline">·</span>
+            <span aria-hidden="true" className="hidden sm:inline">
+              ·
+            </span>
             <span className="hidden sm:inline font-mono tabular-nums text-stone-400">
               {resolutionLabel}
             </span>
@@ -259,7 +291,6 @@ export const HighResArtworkModal: React.FC<HighResArtworkModalProps> = ({
           </div>
         </div>
 
-        {/* Interactive Pan & Zoom Canvas Stage */}
         <div
           ref={stageRef}
           onWheel={handleStageWheel}
@@ -300,13 +331,23 @@ export const HighResArtworkModal: React.FC<HighResArtworkModalProps> = ({
           }}
           onPointerLeave={() => setCursorPos(null)}
           className={`relative flex-1 overflow-hidden select-none ${
-            loupeActive ? 'cursor-crosshair' : zoom > 1 ? 'cursor-grab active:cursor-grabbing' : 'cursor-zoom-in'
+            loupeActive
+              ? 'cursor-crosshair'
+              : zoom > 1
+              ? 'cursor-grab active:cursor-grabbing'
+              : 'cursor-zoom-in'
           }`}
         >
           <canvas ref={displayCanvasRef} className="w-full h-full block" />
+          {imageLoading && (
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[#161412]/70">
+              <span className="text-xs font-mono tracking-wider text-[#D6BC8D]">
+                Loading high-resolution canvas…
+              </span>
+            </div>
+          )}
         </div>
 
-        {/* Bottom Zoom & Pan Toolbar */}
         <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-3 border-t border-white/10 bg-[#1B1815]">
           <div className="flex items-center gap-2">
             <button
@@ -371,7 +412,6 @@ export const HighResArtworkModal: React.FC<HighResArtworkModalProps> = ({
         </div>
       </div>
 
-      {/* Right Sidebar: Museum Accession Metadata & Navigation */}
       <aside className="w-full lg:w-[380px] shrink-0 border-t lg:border-t-0 lg:border-l border-white/10 bg-[#1F1C18] p-6 lg:p-8 flex flex-col justify-between overflow-y-auto">
         <div>
           <p className="text-xs font-mono tracking-widest uppercase text-[#D6BC8D]">
@@ -392,27 +432,44 @@ export const HighResArtworkModal: React.FC<HighResArtworkModalProps> = ({
               </dd>
             </div>
             <div className="py-3 flex justify-between gap-4">
-              <dt className="text-stone-400">Medium</dt>
+              <dt className="text-stone-400">Categories</dt>
               <dd className="text-right text-stone-100">{artwork.mediumLabel}</dd>
             </div>
             <div className="py-3 flex justify-between gap-4">
-              <dt className="text-stone-400">Dimensions</dt>
+              <dt className="text-stone-400">Resolution</dt>
               <dd className="font-mono tabular-nums text-stone-100">
-                {artwork.dimensionsCm}
+                {resolutionLabel || artwork.dimensionsCm}
               </dd>
             </div>
             <div className="py-3 flex justify-between gap-4">
-              <dt className="text-stone-400">Palette</dt>
-              <dd className="text-stone-100">{artwork.palette.name}</dd>
+              <dt className="text-stone-400">Year</dt>
+              <dd className="font-mono tabular-nums text-stone-100">{artwork.year}</dd>
             </div>
-            <div className="py-3 flex justify-between gap-4">
-              <dt className="text-stone-400">Edition Seed</dt>
-              <dd className="font-mono tabular-nums text-stone-100">#{artwork.seed}</dd>
-            </div>
+            {artwork.wpId && (
+              <div className="py-3 flex justify-between gap-4">
+                <dt className="text-stone-400">Portfolio ID</dt>
+                <dd className="font-mono tabular-nums text-stone-100">#{artwork.wpId}</dd>
+              </div>
+            )}
           </dl>
         </div>
 
         <div className="mt-8 space-y-3">
+          {artwork.productUrl && (
+            <a
+              href={artwork.productUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium bg-[#9A3412] text-white rounded-md hover:bg-[#B43D16] transition-colors"
+            >
+              <ExternalLink className="w-4 h-4" />
+              <span>
+                Shop Product on Harmarium
+                {artwork.priceFormatted ? ` · ${artwork.priceFormatted}` : ''}
+              </span>
+            </a>
+          )}
+
           <button
             type="button"
             onClick={() => {
@@ -424,6 +481,18 @@ export const HighResArtworkModal: React.FC<HighResArtworkModalProps> = ({
             <Compass className="w-4 h-4" />
             <span>View Framed in 3D Gallery</span>
           </button>
+
+          {artwork.wpLink && (
+            <a
+              href={artwork.wpLink}
+              target="_blank"
+              rel="noreferrer"
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium border border-white/15 rounded-md text-stone-200 hover:bg-white/10 transition-colors"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span>View Original Post on Harmarium.com</span>
+            </a>
+          )}
 
           <div className="grid grid-cols-2 gap-2.5">
             <button
@@ -450,7 +519,7 @@ export const HighResArtworkModal: React.FC<HighResArtworkModalProps> = ({
             className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs text-stone-400 hover:text-stone-200 transition-colors"
           >
             <Maximize2 className="w-3.5 h-3.5" />
-            <span>Toggle 4.0× Brushstroke Detail</span>
+            <span>Toggle 4.0× Detail Zoom</span>
           </button>
         </div>
       </aside>

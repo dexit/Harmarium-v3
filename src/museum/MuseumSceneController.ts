@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { ROOM_SPECS } from '../art/galleryCatalog';
+import { WP_ROOM_SPECS as ROOM_SPECS } from '../art/wordpressPortfolio';
 import { renderProceduralArtwork } from '../art/proceduralArtEngine';
 import {
   createContactShadowTexture,
@@ -20,15 +20,18 @@ interface ArtworkSceneEntry {
   group: THREE.Group;
   canvasMesh: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshStandardMaterial>;
   hitMesh: THREE.Mesh;
-  texture: THREE.CanvasTexture;
+  texture: THREE.Texture;
   highResUpgraded: boolean;
+  highResLoaded: boolean;
   viewPosition: THREE.Vector3;
   lookAtPosition: THREE.Vector3;
+  revealProgress: number;
 }
 
 export interface MuseumCallbacks {
   onHudUpdate: (state: CameraHudState) => void;
   onArtworkSelect: (artwork: ArtworkSpec) => void;
+  onRoomTransition?: (nextRoomIndex: number, prevRoomIndex: number) => void;
   onWebglError?: () => void;
 }
 
@@ -47,6 +50,24 @@ export class MuseumSceneController {
   private disposableGeometries: THREE.BufferGeometry[] = [];
   private disposableMaterials: THREE.Material[] = [];
 
+  private textureQueue: Array<{
+    entry: ArtworkSceneEntry;
+    url: string;
+    isHighRes: boolean;
+  }> = [];
+  private activeTextureLoads = 0;
+  private readonly maxConcurrentLoads = 6;
+  private decodedImageCache = new Map<string, HTMLImageElement>();
+  private lastNotifiedRoomIndex = 0;
+  private contactShadowTex: THREE.CanvasTexture | null = null;
+  private sharedArtworkMaterials = new Set<THREE.Material>();
+  private keyLight: THREE.DirectionalLight | null = null;
+  private gallerySpotLights: Array<{
+    light: THREE.SpotLight;
+    targetPos: THREE.Vector3;
+    lightPos: THREE.Vector3;
+  }> = [];
+
   private callbacks: MuseumCallbacks;
   private artworks: ArtworkSpec[] = [];
 
@@ -55,9 +76,13 @@ export class MuseumSceneController {
   private walkProgress = 0.02;
   private walkDirection = 1;
   private walkCurve: THREE.CatmullRomCurve3;
-  private baseFov = 52;
-  private targetFov = 52;
-  private currentFov = 52;
+  private baseFov = 50;
+  private targetFov = 50;
+  private currentFov = 50;
+  private stepPhase = 0;
+  private elapsedTime = 0;
+  private currentSpeedFactor = 1;
+  private currentRoll = 0;
 
   private targetPos = new THREE.Vector3(0, 1.85, 5.5);
   private currentPos = new THREE.Vector3(0, 1.85, 5.5);
@@ -131,16 +156,17 @@ export class MuseumSceneController {
       : Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0xebe5da);
-    this.scene.fog = new THREE.Fog(0xebe5da, 18, 72);
+    this.scene.background = new THREE.Color(0xc9c0b2);
+    this.scene.fog = new THREE.FogExp2(0xc9c0b2, 0.0115);
 
     this.camera = new THREE.PerspectiveCamera(this.baseFov, width / height, 0.1, 140);
     this.camera.rotation.order = 'YXZ';
 
-    // Studio RoomEnvironment for authentic bronze/linen/glass PBR reflections
+    // Controlled Studio RoomEnvironment for subtle bronze/parquet sheen without washing out walls or canvases
     const pmremGenerator = new THREE.PMREMGenerator(this.renderer);
     const envTex = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
     this.scene.environment = envTex;
+    this.scene.environmentIntensity = 0.24;
     this.disposableTextures.push(envTex);
     pmremGenerator.dispose();
 
@@ -203,39 +229,57 @@ export class MuseumSceneController {
   }
 
   private setupLighting() {
-    // Cool-sky / warm-floor hemisphere bounce
-    const hemi = new THREE.HemisphereLight(0xf8f6f0, 0xb8a68e, 0.85);
+    // Balanced cool-skylight / warm-oak hemisphere bounce so directional pools and shadows read cleanly
+    const hemi = new THREE.HemisphereLight(0xf3eee4, 0x5f4e3d, 0.56);
     this.scene.add(hemi);
 
-    // Warm skylight directional key light (single shadow caster for optimal FPS)
-    const keyLight = new THREE.DirectionalLight(0xfff5e4, 1.15);
-    keyLight.position.set(8, 18, 6);
+    // Warm overhead skylight directional key light (follows visitor room z-band for crisp bench/plinth/frame shadows)
+    const keyLight = new THREE.DirectionalLight(0xfff1dc, 0.88);
+    keyLight.position.set(5, 14, 4);
+    keyLight.target.position.set(0, 0, -2);
     if (!this.isSoftwareGl) {
       keyLight.castShadow = true;
       keyLight.shadow.mapSize.width = 1024;
       keyLight.shadow.mapSize.height = 1024;
       keyLight.shadow.camera.near = 2;
-      keyLight.shadow.camera.far = 55;
-      keyLight.shadow.camera.left = -16;
-      keyLight.shadow.camera.right = 16;
+      keyLight.shadow.camera.far = 42;
+      keyLight.shadow.camera.left = -14;
+      keyLight.shadow.camera.right = 14;
       keyLight.shadow.camera.top = 16;
       keyLight.shadow.camera.bottom = -16;
-      keyLight.shadow.bias = -0.0005;
-      keyLight.shadow.normalBias = 0.02;
+      keyLight.shadow.bias = -0.0004;
+      keyLight.shadow.normalBias = 0.025;
     }
+    this.keyLight = keyLight;
     this.scene.add(keyLight);
+    this.scene.add(keyLight.target);
 
-    // Soft warm gallery fill lights positioned in each room's skylight coffer
+    // Recessed Skylight Coffer Fill per Room (soft warm daylight diffusion)
     ROOM_SPECS.forEach((room) => {
       const point = new THREE.PointLight(
-        room.index === 3 ? 0xffdfb8 : 0xfff3e0,
-        room.index === 3 ? 22 : 28,
+        room.index === 3 ? 0xffe0b8 : 0xfff4e2,
+        room.index === 3 ? 20 : 24,
         24,
-        1.5
+        1.45
       );
-      point.position.set(0, 5.2, room.zCenter);
+      point.position.set(0, 5.45, room.zCenter);
       this.scene.add(point);
     });
+
+    // Dedicated gallery track SpotLights tracking all paintings in the active & neighboring bays
+    const spotCount = this.isSoftwareGl ? 4 : 6;
+    for (let i = 0; i < spotCount; i++) {
+      const spot = new THREE.SpotLight(0xffe9c8, 32, 11.5, Math.PI / 5.2, 0.72, 1.5);
+      spot.position.set(0, 4.92, -2 - i * 10);
+      spot.target.position.set(-5.7, 2.55, -2 - i * 10);
+      this.scene.add(spot);
+      this.scene.add(spot.target);
+      this.gallerySpotLights.push({
+        light: spot,
+        targetPos: new THREE.Vector3(-5.7, 2.55, -2 - i * 10),
+        lightPos: new THREE.Vector3(0, 4.92, -2 - i * 10),
+      });
+    }
   }
 
   private buildMuseumArchitecture() {
@@ -243,15 +287,17 @@ export class MuseumSceneController {
       createHerringboneFloorTextures(this.maxAnisotropy);
     const plasterMap = createPlasterWallTexture(this.maxAnisotropy);
     const shadowTex = createContactShadowTexture();
+    this.contactShadowTex = shadowTex;
     this.disposableTextures.push(floorMap, floorRough, plasterMap, shadowTex);
 
-    // Continuous Herringbone Oak Parquet Floor
+    // Waxed Herringbone Oak Parquet Floor with measured gallery sheen
     const floorGeo = new THREE.PlaneGeometry(14, 92);
     const floorMat = new THREE.MeshStandardMaterial({
       map: floorMap,
       roughnessMap: floorRough,
-      roughness: 0.58,
+      roughness: 0.44,
       metalness: 0.05,
+      envMapIntensity: 0.65,
     });
     const floor = new THREE.Mesh(floorGeo, floorMat);
     floor.rotation.x = -Math.PI / 2;
@@ -316,8 +362,9 @@ export class MuseumSceneController {
       const wallMat = new THREE.MeshStandardMaterial({
         color: room.wallColor,
         map: plasterMap,
-        roughness: 0.86,
-        metalness: 0.02,
+        roughness: 0.88,
+        metalness: 0.01,
+        envMapIntensity: 0.22,
       });
       this.disposableMaterials.push(wallMat);
 
@@ -347,12 +394,42 @@ export class MuseumSceneController {
       skylight.position.set(0, wallHeight - 0.01, room.zCenter);
       this.scene.add(skylight);
 
-      // Skylight Bronze Coffer Frame
+      // Skylight Bronze Coffer Frame & Soft Atmospheric Light Veil
       const cofferRimGeo = new THREE.BoxGeometry(5.1, 0.12, 9.8);
       const cofferRim = new THREE.Mesh(cofferRimGeo, bronzeMat);
       cofferRim.position.set(0, wallHeight + 0.02, room.zCenter);
       this.scene.add(cofferRim);
       this.disposableGeometries.push(cofferRimGeo);
+
+      const shaftGeo = new THREE.PlaneGeometry(4.4, 5.2);
+      const shaftMat = new THREE.MeshBasicMaterial({
+        color: room.index === 3 ? 0xffe6c2 : 0xfff8eb,
+        transparent: true,
+        opacity: room.index === 3 ? 0.022 : 0.032,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      });
+      const shaft = new THREE.Mesh(shaftGeo, shaftMat);
+      shaft.position.set(0, 3.6, room.zCenter);
+      shaft.rotation.y = Math.PI * 0.25;
+      this.scene.add(shaft);
+      this.disposableGeometries.push(shaftGeo);
+      this.disposableMaterials.push(shaftMat);
+
+      // Architectural Wall Pilasters & Track Lighting Rails for wall relief depth
+      const pilasterRibGeo = new THREE.BoxGeometry(0.18, wallHeight - 1.2, 0.36);
+      const railGeo = new THREE.BoxGeometry(0.06, 0.06, roomLength - 2);
+      this.disposableGeometries.push(pilasterRibGeo, railGeo);
+      [-1, 1].forEach((side) => {
+        [-6.8, 6.8].forEach((zOff) => {
+          const rib = new THREE.Mesh(pilasterRibGeo, trimMat);
+          rib.position.set(side * (roomHalfW - 0.12), wallHeight / 2, room.zCenter + zOff);
+          this.scene.add(rib);
+        });
+        const trackRail = new THREE.Mesh(railGeo, bronzeMat);
+        trackRail.position.set(side * 4.45, 4.92, room.zCenter);
+        this.scene.add(trackRail);
+      });
 
       // End Walls (Entrance behind camera at +8, Far Alcove at -72)
       if (rIdx === 0) {
@@ -531,24 +608,26 @@ export class MuseumSceneController {
     return group;
   }
 
-  public rebuildArtworks(artworks: ArtworkSpec[]) {
-    // Clean up existing frames and per-artwork GPU resources before regenerating
-    this.artworkEntries.forEach((entry) => {
-      this.scene.remove(entry.group);
-      entry.group.traverse((child) => {
-        if ((child as THREE.Mesh).isMesh) {
-          const mesh = child as THREE.Mesh;
-          mesh.geometry.dispose();
-          const mat = mesh.material as THREE.MeshStandardMaterial | THREE.MeshBasicMaterial;
-          if (mat && typeof mat.dispose === 'function') {
-            if ('map' in mat && mat.map) {
-              mat.map.dispose();
-            }
-            mat.dispose();
+  private disposeEntryGroup(entry: ArtworkSceneEntry) {
+    this.scene.remove(entry.group);
+    entry.group.traverse((child) => {
+      if ((child as THREE.Mesh).isMesh) {
+        const mesh = child as THREE.Mesh;
+        mesh.geometry.dispose();
+        const mat = mesh.material as THREE.MeshStandardMaterial | THREE.MeshBasicMaterial;
+        if (mat && typeof mat.dispose === 'function' && !this.sharedArtworkMaterials.has(mat)) {
+          if ('map' in mat && mat.map && mat.map !== this.contactShadowTex) {
+            mat.map.dispose();
           }
+          mat.dispose();
         }
-      });
+      }
     });
+  }
+
+  public rebuildArtworks(artworks: ArtworkSpec[]) {
+    this.textureQueue = [];
+    this.artworkEntries.forEach((entry) => this.disposeEntryGroup(entry));
     this.artworkEntries = [];
     this.hitMeshes = [];
     this.focusedArtworkId = null;
@@ -556,6 +635,36 @@ export class MuseumSceneController {
 
     this.artworks = artworks;
     this.buildArtworks(artworks);
+    this.emitHudState(true);
+  }
+
+  public replaceRoomArtworks(roomIndex: number, nextSpecs: ArtworkSpec[]) {
+    const removedSet = new Set<ArtworkSceneEntry>();
+    this.artworkEntries = this.artworkEntries.filter((entry) => {
+      if (entry.spec.roomIndex === roomIndex) {
+        removedSet.add(entry);
+        this.disposeEntryGroup(entry);
+        return false;
+      }
+      return true;
+    });
+
+    if (removedSet.size > 0) {
+      this.textureQueue = this.textureQueue.filter((q) => !removedSet.has(q.entry));
+      this.hitMeshes = this.artworkEntries.map((e) => e.hitMesh);
+      if (
+        this.focusedArtworkId &&
+        Array.from(removedSet).some((e) => e.spec.id === this.focusedArtworkId)
+      ) {
+        this.focusedArtworkId = null;
+      }
+    }
+
+    this.artworks = [
+      ...this.artworks.filter((a) => a.roomIndex !== roomIndex),
+      ...nextSpecs,
+    ];
+    this.buildArtworks(nextSpecs);
     this.emitHudState(true);
   }
 
@@ -580,6 +689,10 @@ export class MuseumSceneController {
       roughness: 0.35,
       metalness: 0.72,
     });
+    this.sharedArtworkMaterials.add(outerFrameMat);
+    this.sharedArtworkMaterials.add(brassFilletMat);
+    this.sharedArtworkMaterials.add(matboardMat);
+    this.sharedArtworkMaterials.add(trackFixtureMat);
     this.disposableMaterials.push(
       outerFrameMat,
       brassFilletMat,
@@ -641,11 +754,44 @@ export class MuseumSceneController {
       group.add(matMesh);
       this.disposableGeometries.push(matGeo);
 
-      // 4. Programmatically Painted Canvas Texture
-      const cw = art.aspect === 'landscape' ? 1024 : art.aspect === 'square' ? 896 : 768;
-      const ch = art.aspect === 'landscape' ? 744 : art.aspect === 'square' ? 896 : 960;
+      // 4. Primed linen ground for WordPress works (or programmatic portrait in generative mode)
+      const hasWpImage = Boolean(art.galleryUrl || art.thumbUrl);
+      const cw = hasWpImage
+        ? 128
+        : art.aspect === 'landscape'
+        ? 640
+        : art.aspect === 'square'
+        ? 512
+        : 480;
+      const ch = hasWpImage
+        ? 128
+        : art.aspect === 'landscape'
+        ? 464
+        : art.aspect === 'square'
+        ? 512
+        : 600;
       const paintCanvas = document.createElement('canvas');
-      renderProceduralArtwork(art, paintCanvas, cw, ch);
+      if (hasWpImage) {
+        paintCanvas.width = cw;
+        paintCanvas.height = ch;
+        const pctx = paintCanvas.getContext('2d');
+        if (pctx) {
+          pctx.fillStyle = '#EAE3D6';
+          pctx.fillRect(0, 0, cw, ch);
+          pctx.strokeStyle = 'rgba(130, 114, 92, 0.14)';
+          pctx.lineWidth = 1;
+          for (let i = 0; i < cw; i += 4) {
+            pctx.beginPath();
+            pctx.moveTo(i, 0);
+            pctx.lineTo(i, ch);
+            pctx.moveTo(0, i);
+            pctx.lineTo(cw, i);
+            pctx.stroke();
+          }
+        }
+      } else {
+        renderProceduralArtwork(art, paintCanvas, cw, ch);
+      }
 
       const artTex = new THREE.CanvasTexture(paintCanvas);
       artTex.colorSpace = THREE.SRGBColorSpace;
@@ -656,8 +802,9 @@ export class MuseumSceneController {
       const artGeo = new THREE.PlaneGeometry(artW, artH);
       const artMat = new THREE.MeshStandardMaterial({
         map: artTex,
-        roughness: art.medium === 'acrylic' ? 0.36 : 0.72,
-        metalness: 0.02,
+        roughness: art.medium === 'acrylic' ? 0.45 : 0.76,
+        metalness: 0.01,
+        envMapIntensity: 0.16,
       });
       const artMesh = new THREE.Mesh(artGeo, artMat);
       artMesh.position.set(0, 0, 0.036);
@@ -680,13 +827,36 @@ export class MuseumSceneController {
       this.disposableGeometries.push(plaqueGeo);
       this.disposableMaterials.push(plaqueMat);
 
-      // 6. Overhead Gallery Track Spotlight Fixture aimed at canvas
+      // 6. Overhead Gallery Track Spotlight Fixture mounted on bronze ceiling rail + warm lens
       const fixtureGeo = new THREE.CylinderGeometry(0.055, 0.075, 0.22, 14);
       const fixture = new THREE.Mesh(fixtureGeo, trackFixtureMat);
-      fixture.position.set(0, 2.35, 1.35);
-      fixture.rotation.x = Math.PI * 0.28;
+      fixture.position.set(0, 2.37, 1.43);
+      fixture.rotation.x = Math.PI * 0.29;
       group.add(fixture);
-      this.disposableGeometries.push(fixtureGeo);
+
+      const lensGeo = new THREE.CircleGeometry(0.062, 14);
+      const lensMat = new THREE.MeshBasicMaterial({ color: 0xfff1cf });
+      const lens = new THREE.Mesh(lensGeo, lensMat);
+      lens.position.set(0, 2.29, 1.34);
+      lens.rotation.x = Math.PI * 0.79;
+      group.add(lens);
+      this.disposableGeometries.push(fixtureGeo, lensGeo);
+      this.disposableMaterials.push(lensMat);
+
+      // Subtle warm wall-wash glow halo behind framed painting
+      const haloGeo = new THREE.PlaneGeometry(fw + 1.35, fh + 1.45);
+      const haloMat = new THREE.MeshBasicMaterial({
+        map: this.contactShadowTex,
+        color: 0xffecc9,
+        transparent: true,
+        opacity: 0.12,
+        depthWrite: false,
+      });
+      const halo = new THREE.Mesh(haloGeo, haloMat);
+      halo.position.set(0, 0.14, 0.008);
+      group.add(halo);
+      this.disposableGeometries.push(haloGeo);
+      this.disposableMaterials.push(haloMat);
 
       // 7. Invisible Raycast Hit Proxy on Layer 1
       const hitGeo = new THREE.BoxGeometry(fw + 0.35, fh + 0.35, 0.25);
@@ -719,17 +889,115 @@ export class MuseumSceneController {
         art.position[2]
       );
 
-      this.artworkEntries.push({
+      const entry: ArtworkSceneEntry = {
         spec: art,
         group,
         canvasMesh: artMesh,
         hitMesh,
         texture: artTex,
         highResUpgraded: false,
+        highResLoaded: false,
         viewPosition,
         lookAtPosition,
-      });
+        revealProgress: 1,
+      };
+      this.artworkEntries.push(entry);
+
+      // Enqueue fluid distance-prioritized lazy load of WordPress image
+      const gallerySrc = art.galleryUrl || art.thumbUrl;
+      if (gallerySrc) {
+        this.enqueueTextureLoad(entry, gallerySrc, false);
+      }
     });
+    this.pumpTextureQueue();
+  }
+
+  private applyImageToEntry(
+    entry: ArtworkSceneEntry,
+    img: HTMLImageElement,
+    isHighRes: boolean
+  ) {
+    if (this.destroyed || !this.artworkEntries.includes(entry)) return;
+    if (entry.highResLoaded && !isHighRes) return;
+    if (isHighRes) entry.highResLoaded = true;
+
+    const loadedTex = new THREE.Texture(img);
+    loadedTex.colorSpace = THREE.SRGBColorSpace;
+    loadedTex.anisotropy = this.maxAnisotropy;
+    loadedTex.needsUpdate = true;
+
+    const prev = entry.texture;
+    entry.canvasMesh.material.map = loadedTex;
+    entry.canvasMesh.material.color.setHex(0xe5ddd0);
+    entry.canvasMesh.material.needsUpdate = true;
+    entry.texture = loadedTex;
+    entry.revealProgress = 0;
+    prev.dispose();
+  }
+
+  private enqueueTextureLoad(
+    entry: ArtworkSceneEntry,
+    url: string,
+    isHighRes: boolean
+  ) {
+    const cached = this.decodedImageCache.get(url);
+    if (cached) {
+      this.applyImageToEntry(entry, cached, isHighRes);
+      return;
+    }
+    const alreadyQueued = this.textureQueue.some(
+      (q) => q.entry === entry && q.url === url
+    );
+    if (!alreadyQueued) {
+      this.textureQueue.push({ entry, url, isHighRes });
+    }
+  }
+
+  private pumpTextureQueue() {
+    if (this.destroyed) return;
+    if (this.textureQueue.length > 1) {
+      this.textureQueue.sort((a, b) => {
+        const distA = Math.abs(a.entry.spec.position[2] - this.currentPos.z);
+        const distB = Math.abs(b.entry.spec.position[2] - this.currentPos.z);
+        return distA - distB;
+      });
+    }
+
+    while (
+      this.activeTextureLoads < this.maxConcurrentLoads &&
+      this.textureQueue.length > 0
+    ) {
+      const task = this.textureQueue.shift()!;
+      if (!this.artworkEntries.includes(task.entry)) continue;
+
+      const cached = this.decodedImageCache.get(task.url);
+      if (cached) {
+        this.applyImageToEntry(task.entry, cached, task.isHighRes);
+        continue;
+      }
+
+      this.activeTextureLoads++;
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.decoding = 'async';
+      img.onload = () => {
+        this.activeTextureLoads = Math.max(0, this.activeTextureLoads - 1);
+        if (!this.destroyed) {
+          if (this.decodedImageCache.size >= 64) {
+            const oldestKey = this.decodedImageCache.keys().next().value;
+            if (oldestKey) this.decodedImageCache.delete(oldestKey);
+          }
+          this.decodedImageCache.set(task.url, img);
+          this.applyImageToEntry(task.entry, img, task.isHighRes);
+          this.pumpTextureQueue();
+        }
+      };
+      img.onerror = () => {
+        this.activeTextureLoads = Math.max(0, this.activeTextureLoads - 1);
+        if (!this.destroyed) this.pumpTextureQueue();
+      };
+      img.src = task.url;
+    }
   }
 
   private upgradeArtworkTextureToHighRes(entry: ArtworkSceneEntry) {
@@ -737,6 +1005,12 @@ export class MuseumSceneController {
     entry.highResUpgraded = true;
 
     const art = entry.spec;
+    if (art.fullUrl) {
+      this.enqueueTextureLoad(entry, art.fullUrl, true);
+      this.pumpTextureQueue();
+      return;
+    }
+
     const cw = art.aspect === 'landscape' ? 1920 : art.aspect === 'square' ? 1536 : 1440;
     const ch = art.aspect === 'landscape' ? 1396 : art.aspect === 'square' ? 1536 : 1800;
 
@@ -1002,9 +1276,16 @@ export class MuseumSceneController {
     if (!force && now - this.lastHudEmitAt < 180) return;
     this.lastHudEmitAt = now;
 
+    const nextRoom = this.computeNearestRoomIndex(this.currentPos.z);
+    if (nextRoom !== this.lastNotifiedRoomIndex) {
+      const prevRoom = this.lastNotifiedRoomIndex;
+      this.lastNotifiedRoomIndex = nextRoom;
+      this.callbacks.onRoomTransition?.(nextRoom, prevRoom);
+    }
+
     this.callbacks.onHudUpdate({
       mode: this.mode,
-      currentRoomIndex: this.computeNearestRoomIndex(this.currentPos.z),
+      currentRoomIndex: nextRoom,
       zoomFactor: Number((this.baseFov / this.currentFov).toFixed(2)),
       focusedArtworkId: this.focusedArtworkId,
       hoveredArtworkId: this.hoveredArtworkId,
@@ -1097,9 +1378,42 @@ export class MuseumSceneController {
       this.clampPositionInsideMuseum(this.targetPos);
     }
 
-    // 2. Automatic Architectural Walkthrough along Catmull-Rom Spline
+    this.elapsedTime += dt;
+
+    // 2. Human-Like Museum Stroll along Catmull-Rom Spline
     if (this.mode === 'walkthrough') {
-      this.walkProgress += this.walkDirection * dt * 0.015;
+      // Find closest painting ahead/beside visitor to naturally linger & turn gaze
+      let nearestArt: ArtworkSceneEntry | null = null;
+      let nearestDist = 7.2;
+      for (const entry of this.artworkEntries) {
+        const dz = entry.spec.position[2] - this.currentPos.z;
+        // Favor artworks slightly ahead or directly beside the visitor in walk direction
+        const directionalDist =
+          this.walkDirection > 0
+            ? dz < 1.2 && dz > -7.2
+              ? Math.abs(dz)
+              : 99
+            : dz > -1.2 && dz < 7.2
+            ? Math.abs(dz)
+            : 99;
+        if (directionalDist < nearestDist) {
+          nearestDist = directionalDist;
+          nearestArt = entry;
+        }
+      }
+
+      const proximityWeight = nearestArt
+        ? THREE.MathUtils.smoothstep(7.2 - nearestDist, 0, 5.4)
+        : 0;
+      const desiredSpeedFactor = 1.0 - proximityWeight * 0.62;
+      this.currentSpeedFactor = THREE.MathUtils.damp(
+        this.currentSpeedFactor,
+        desiredSpeedFactor,
+        2.4,
+        dt
+      );
+
+      this.walkProgress += this.walkDirection * dt * 0.0155 * this.currentSpeedFactor;
       if (this.walkProgress >= 0.995) {
         this.walkProgress = 0.995;
         this.walkDirection = -1;
@@ -1110,43 +1424,35 @@ export class MuseumSceneController {
 
       this.walkCurve.getPointAt(this.walkProgress, this.targetPos);
       const lookAheadT = THREE.MathUtils.clamp(
-        this.walkProgress + this.walkDirection * 0.045,
+        this.walkProgress + this.walkDirection * 0.065,
         0,
         1
       );
       this.walkCurve.getPointAt(lookAheadT, _lookTarget);
-
-      // Gentle curatorial head-turn toward nearby artworks as we walk past
-      let nearestArt: ArtworkSceneEntry | null = null;
-      let nearestDist = 7.5;
-      for (const entry of this.artworkEntries) {
-        const d = Math.abs(entry.spec.position[2] - this.targetPos.z);
-        if (d < nearestDist) {
-          nearestDist = d;
-          nearestArt = entry;
-        }
-      }
+      _lookTarget.y = 2.02;
 
       if (nearestArt) {
         this.upgradeArtworkTextureToHighRes(nearestArt);
-        const weight = THREE.MathUtils.smoothstep(7.5 - nearestDist, 0, 5.5) * 0.62;
-        _lookTarget.lerp(nearestArt.lookAtPosition, weight);
+        _lookTarget.lerp(nearestArt.lookAtPosition, proximityWeight * 0.66);
       }
 
       _vec3A.subVectors(_lookTarget, this.targetPos).normalize();
       const desiredYaw = Math.atan2(-_vec3A.x, -_vec3A.z);
-      const desiredPitch = Math.asin(THREE.MathUtils.clamp(_vec3A.y, -0.5, 0.5));
+      const desiredPitch = Math.asin(THREE.MathUtils.clamp(_vec3A.y, -0.45, 0.45));
 
       let yawDiff = desiredYaw - this.targetYaw;
       while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
       while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
       this.targetYaw += yawDiff;
       this.targetPitch = desiredPitch;
+
+      // Advance organic human step cadence proportionally to actual walking speed
+      this.stepPhase += dt * 4.9 * this.currentSpeedFactor;
     }
 
     // 3. Smooth frame-rate independent exponential damping
-    const lambdaPos = this.mode === 'walkthrough' ? 2.8 : 5.5;
-    const lambdaRot = this.mode === 'walkthrough' ? 2.4 : 7.0;
+    const lambdaPos = this.mode === 'walkthrough' ? 2.4 : 5.5;
+    const lambdaRot = this.mode === 'walkthrough' ? 1.85 : 7.0;
 
     this.currentPos.x = THREE.MathUtils.damp(this.currentPos.x, this.targetPos.x, lambdaPos, dt);
     this.currentPos.y = THREE.MathUtils.damp(this.currentPos.y, this.targetPos.y, lambdaPos, dt);
@@ -1156,22 +1462,67 @@ export class MuseumSceneController {
     this.currentPitch = THREE.MathUtils.damp(this.currentPitch, this.targetPitch, lambdaRot, dt);
     this.currentFov = THREE.MathUtils.damp(this.currentFov, this.targetFov, 7.5, dt);
 
-    // Subtle museum footstep breathing bob during walkthrough
-    const bobOffset =
-      this.mode === 'walkthrough'
-        ? Math.sin(this.walkProgress * Math.PI * 48) * 0.016
-        : 0;
+    // Organic human footstep cadence + lateral weight shift + quiet standing breath
+    const gaitAmp = this.mode === 'walkthrough' ? this.currentSpeedFactor : 0;
+    const stepBob = Math.sin(this.stepPhase * 2) * 0.017 * gaitAmp;
+    const breathBob = Math.sin(this.elapsedTime * 1.35) * 0.004;
+    const lateralSway = Math.cos(this.stepPhase) * 0.014 * gaitAmp;
+    const targetRoll = Math.sin(this.stepPhase) * 0.0045 * gaitAmp;
+    this.currentRoll = THREE.MathUtils.damp(this.currentRoll, targetRoll, 5.0, dt);
+
+    _vec3A.set(1, 0, 0).applyAxisAngle(_vec3B.set(0, 1, 0), this.currentYaw);
 
     this.camera.position.set(
-      this.currentPos.x,
-      this.currentPos.y + bobOffset,
-      this.currentPos.z
+      this.currentPos.x + _vec3A.x * lateralSway,
+      this.currentPos.y + stepBob + breathBob,
+      this.currentPos.z + _vec3A.z * lateralSway
     );
-    this.camera.rotation.set(this.currentPitch, this.currentYaw, 0, 'YXZ');
+    this.camera.rotation.set(this.currentPitch, this.currentYaw, this.currentRoll, 'YXZ');
 
     if (Math.abs(this.camera.fov - this.currentFov) > 0.02) {
       this.camera.fov = this.currentFov;
       this.camera.updateProjectionMatrix();
+    }
+
+    // Keep directional skylight shadows centered around visitor's current room zone
+    if (this.keyLight) {
+      const zCenter = this.currentPos.z;
+      this.keyLight.position.set(5, 14, zCenter + 6);
+      this.keyLight.target.position.set(0, 0, zCenter - 2);
+      this.keyLight.target.updateMatrixWorld();
+    }
+
+    // Track closest artworks with overhead museum SpotLights aligned to bronze ceiling rails
+    if (this.artworkEntries.length > 0 && this.gallerySpotLights.length > 0) {
+      const sorted = [...this.artworkEntries].sort(
+        (a, b) =>
+          Math.abs(a.spec.position[2] - this.currentPos.z) -
+          Math.abs(b.spec.position[2] - this.currentPos.z)
+      );
+      for (let i = 0; i < this.gallerySpotLights.length; i++) {
+        const entry = sorted[i % sorted.length];
+        const rig = this.gallerySpotLights[i];
+        _vec3B
+          .set(0, 2.37, 1.43)
+          .applyAxisAngle(_vec3A.set(0, 1, 0), entry.spec.rotationY);
+        rig.lightPos.set(
+          entry.spec.position[0] + _vec3B.x,
+          entry.spec.position[1] + _vec3B.y,
+          entry.spec.position[2] + _vec3B.z
+        );
+        rig.targetPos.copy(entry.lookAtPosition);
+        rig.light.position.lerp(rig.lightPos, Math.min(1, dt * 5));
+        rig.light.target.position.lerp(rig.targetPos, Math.min(1, dt * 5));
+      }
+    }
+
+    // Smooth canvas reveal easing after fluid lazy-load finishes
+    for (const entry of this.artworkEntries) {
+      if (entry.revealProgress < 1) {
+        entry.revealProgress = Math.min(1, entry.revealProgress + dt * 2.8);
+        const c = 0.88 + 0.12 * entry.revealProgress;
+        entry.canvasMesh.material.color.setRGB(c, c * 0.99, c * 0.97);
+      }
     }
 
     this.emitHudState(false);
