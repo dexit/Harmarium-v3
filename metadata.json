@@ -1,0 +1,6 @@
+{
+  "name": "Harmarium — Generative Museum & Portrait Gallery",
+  "description": "An interactive 3D architectural museum walkthrough featuring programmatically generated portrait art across acrylic, oil pastel, watercolor, and archival ink with panning and high-resolution zoom.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
